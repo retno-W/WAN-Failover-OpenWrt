@@ -1,0 +1,17 @@
+{
+	"luci-app-wanfailover": {
+		"description": "Grant access to WAN Failover",
+		"read": {
+			"file": {
+				"/var/run/wanfailover/status": [ "read" ]
+			},
+			"ubus": {
+				"network.interface": [ "dump" ]
+			},
+			"uci": [ "wanfailover", "network", "firewall" ]
+		},
+		"write": {
+			"uci": [ "wanfailover" ]
+		}
+	}
+}

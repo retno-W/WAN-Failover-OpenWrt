@@ -1,0 +1,275 @@
+#!/bin/sh
+# wanfailover - failover WAN sederhana untuk OpenWrt (BUKAN load balancing)
+#
+# Cara kerja:
+#  - Setiap WAN dipantau dengan ping lewat port/device-nya sendiri (ping -I),
+#    jadi tetap bisa dibedakan walau gateway ISP sama (mis. 192.168.100.1).
+#  - Yang dipakai hanya WAN dengan metric terkecil yang masih nyala.
+#  - WAN yang gagal ping "dimatikan" dengan menaikkan metric route default-nya
+#    (+1000). Interface tetap hidup sehingga ping tetap jalan; begitu pulih,
+#    metric dikembalikan dan WAN itu otomatis jadi utama lagi bila prioritasnya
+#    paling tinggi.
+
+. /lib/functions.sh
+. /lib/functions/network.sh
+
+NAME=wanfailover
+RUNDIR=/var/run/wanfailover
+STATUS_FILE=$RUNDIR/status
+DOWN_OFFSET=1000
+
+log() { logger -t "$NAME" "$*"; }
+
+# variabel per-WAN: vset STATE wan up  /  vget STATE wan
+key()  { echo "$1" | tr -c 'A-Za-z0-9_\n' '_'; }
+vget() { eval "echo \"\${${1}_$(key "$2")}\""; }
+vset() { eval "${1}_$(key "$2")=\"\$3\""; }
+
+WANS=""
+SKIP=""
+ACTIVE=""
+LAST_USED=""
+
+add_wan() { # iface [metric]
+	case " $WANS " in *" $1 "*) return 0 ;; esac
+	case " $SKIP " in *" $1 "*) return 0 ;; esac
+	WANS="$WANS $1"
+	vset METRIC "$1" "$2"
+}
+
+cb_manual() {
+	local iface metric en
+	config_get iface "$1" interface
+	config_get metric "$1" metric
+	config_get_bool en "$1" enabled 1
+	[ -n "$iface" ] || return 0
+	if [ "$en" = 1 ]; then add_wan "$iface" "$metric"; else SKIP="$SKIP $iface"; fi
+}
+
+cb_zone() {
+	local name masq nets n proto
+	config_get name "$1" name
+	config_get_bool masq "$1" masq 0
+	[ "$name" = wan ] || [ "$masq" = 1 ] || return 0
+	config_get nets "$1" network
+	for n in $nets; do
+		proto=$(uci -q get network."$n".proto)
+		case "$proto" in
+			""|none|dhcpv6|6in4|6to4|6rd|dslite|map|464xlat) continue ;;
+		esac
+		add_wan "$n" ""
+	done
+}
+
+load_config() {
+	config_load wanfailover
+	config_get INTERVAL global interval 5
+	config_get TIMEOUT global timeout 2
+	config_get FAIL_COUNT global fail_count 3
+	config_get UP_COUNT global up_count 5
+	config_get TARGETS global targets
+	config_get_bool AUTO global auto_detect 1
+	config_get_bool FLUSH global flush_conntrack 1
+	[ -n "$TARGETS" ] || TARGETS="8.8.8.8 1.1.1.1"
+
+	# WAN manual dulu (metric manual menang), lalu deteksi otomatis
+	config_foreach cb_manual wan
+	if [ "$AUTO" = 1 ]; then
+		config_load firewall
+		config_foreach cb_zone zone
+	fi
+
+	# metric: manual > metric di /etc/config/network > urutan (10, 20, 30, ...)
+	local w m i=0
+	for w in $WANS; do
+		i=$((i + 1))
+		m=$(vget METRIC "$w")
+		[ -n "$m" ] || m=$(uci -q get network."$w".metric)
+		[ -n "$m" ] || m=$((i * 10))
+		vset METRIC "$w" "$m"
+		vset STATE "$w" up
+		vset FAILS "$w" 0
+		vset OKS "$w" 0
+		vset DEV "$w" -
+		vset GW "$w" -
+	done
+
+	# urutkan berdasarkan metric (prioritas utama di depan)
+	WANS=$(for w in $WANS; do echo "$(vget METRIC "$w") $w"; done | sort -n | awk '{printf "%s ", $2}')
+}
+
+ping_ok() { # dev
+	local t
+	for t in $TARGETS; do
+		ping -I "$1" -c 1 -W "$TIMEOUT" -q "$t" >/dev/null 2>&1 && return 0
+	done
+	return 1
+}
+
+is_ptp() {
+	case "$1" in ppp*|pptp-*|l2tp-*|3g-*|wwan*|tun*|wg*) return 0 ;; esac
+	return 1
+}
+
+# Pastikan device punya tepat satu route default dengan metric yang diinginkan
+set_route() { # dev gw metric
+	local dev="$1" gw="$2" m="$3" cur n=0
+	case "$gw" in -|0.0.0.0) gw="" ;; esac
+	[ -z "$gw" ] && ! is_ptp "$dev" && return 1
+
+	cur=$(ip route show default dev "$dev" 2>/dev/null)
+	if [ "$(echo "$cur" | grep -c .)" = 1 ] && echo "$cur" | grep -qFw "metric $m"; then
+		[ -z "$gw" ] && return 0
+		echo "$cur" | grep -qFw "via $gw" && return 0
+	fi
+
+	while ip route del default dev "$dev" 2>/dev/null; do
+		n=$((n + 1)); [ "$n" -gt 20 ] && break
+	done
+	if [ -n "$gw" ]; then
+		ip route add default via "$gw" dev "$dev" metric "$m" 2>/dev/null
+	else
+		ip route add default dev "$dev" metric "$m" 2>/dev/null
+	fi
+}
+
+# rp_filter longgar, supaya balasan ping lewat WAN cadangan tidak dibuang kernel
+set_rpfilter() {
+	local f="/proc/sys/net/ipv4/conf/$1/rp_filter"
+	[ -w "$f" ] && [ "$(cat "$f")" != 2 ] && echo 2 > "$f"
+}
+
+flush_conntrack() {
+	if command -v conntrack >/dev/null 2>&1; then
+		conntrack -F >/dev/null 2>&1
+	elif [ -w /proc/net/nf_conntrack ]; then
+		echo f > /proc/net/nf_conntrack 2>/dev/null
+	fi
+}
+
+check_one() { # iface
+	local w="$1" dev="" gw="" st base n
+	st=$(vget STATE "$w")
+	base=$(vget METRIC "$w")
+	network_get_device dev "$w"
+	network_get_gateway gw "$w" 1
+	vset DEV "$w" "${dev:--}"
+	vset GW "$w" "${gw:--}"
+
+	if [ -z "$dev" ] || ! network_is_up "$w"; then
+		[ "$st" = offline ] || log "$w: interface tidak terhubung (offline)"
+		vset STATE "$w" offline
+		vset FAILS "$w" 0
+		vset OKS "$w" 0
+		return
+	fi
+
+	if [ "$st" = offline ]; then
+		log "$w ($dev): interface terhubung lagi, menunggu ping stabil"
+		st=down
+	fi
+
+	set_rpfilter "$dev"
+
+	if ping_ok "$dev"; then
+		vset FAILS "$w" 0
+		n=$(( $(vget OKS "$w") + 1 ))
+		vset OKS "$w" "$n"
+		if [ "$st" != up ] && [ "$n" -ge "$UP_COUNT" ]; then
+			st=up
+			log "$w ($dev): PULIH, ping berhasil $n kali berturut-turut"
+		fi
+	else
+		vset OKS "$w" 0
+		n=$(( $(vget FAILS "$w") + 1 ))
+		vset FAILS "$w" "$n"
+		if [ "$st" = up ] && [ "$n" -ge "$FAIL_COUNT" ]; then
+			st=down
+			log "$w ($dev): GAGAL, ping tidak dibalas $n kali berturut-turut"
+		fi
+	fi
+
+	vset STATE "$w" "$st"
+	if [ "$st" = up ]; then
+		set_route "$dev" "$gw" "$base"
+	else
+		set_route "$dev" "$gw" $((base + DOWN_OFFSET))
+	fi
+}
+
+pick_active() {
+	local w new=""
+	for w in $WANS; do
+		[ "$(vget STATE "$w")" = up ] && { new=$w; break; }
+	done
+	[ "$new" = "$ACTIVE" ] && return 0
+
+	if [ -n "$new" ]; then
+		log "WAN utama sekarang: $new ($(vget DEV "$new"), metric $(vget METRIC "$new"))"
+		if [ -n "$LAST_USED" ] && [ "$LAST_USED" != "$new" ] && [ "$FLUSH" = 1 ]; then
+			flush_conntrack
+		fi
+		LAST_USED=$new
+	else
+		log "PERINGATAN: semua WAN gagal ping!"
+	fi
+	ACTIVE=$new
+}
+
+write_status() {
+	local w a
+	{
+		echo "time $(date +%s)"
+		for w in $WANS; do
+			a=0; [ "$w" = "$ACTIVE" ] && a=1
+			echo "wan $w $(vget DEV "$w") $(vget GW "$w") $(vget METRIC "$w") $(vget STATE "$w") $a"
+		done
+	} > "$STATUS_FILE.tmp" && mv -f "$STATUS_FILE.tmp" "$STATUS_FILE"
+}
+
+cleanup() {
+	local w
+	for w in $WANS; do
+		[ "$(vget STATE "$w")" = offline ] && continue
+		[ "$(vget DEV "$w")" = - ] && continue
+		set_route "$(vget DEV "$w")" "$(vget GW "$w")" "$(vget METRIC "$w")"
+	done
+	rm -f "$STATUS_FILE"
+	log "Berhenti, metric route dikembalikan normal"
+	exit 0
+}
+
+run() {
+	mkdir -p "$RUNDIR"
+	trap cleanup INT TERM
+	load_config
+
+	if [ -z "$WANS" ]; then
+		log "Tidak ada WAN terdeteksi. Cek zona firewall WAN atau tambahkan WAN manual."
+		: > "$STATUS_FILE"
+		while :; do sleep 3600 & wait $!; done
+	fi
+
+	log "Mulai memantau (urutan prioritas): $(for w in $WANS; do printf '%s[metric %s] ' "$w" "$(vget METRIC "$w")"; done)"
+
+	while :; do
+		network_flush_cache
+		for w in $WANS; do check_one "$w"; done
+		pick_active
+		write_status
+		sleep "$INTERVAL" & wait $!
+	done
+}
+
+case "$1" in
+	status)
+		if [ -s "$STATUS_FILE" ]; then
+			awk '$1=="wan" { printf "%-10s port %-12s gw %-16s metric %-5s %-8s %s\n", $2, $3, $4, $5, $6, ($7=="1" ? "<== DIPAKAI" : "") }' "$STATUS_FILE"
+		else
+			echo "wanfailover tidak berjalan"
+		fi
+		;;
+	*)
+		run
+		;;
+esac

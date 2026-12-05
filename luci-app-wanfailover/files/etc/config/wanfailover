@@ -1,0 +1,29 @@
+
+config global 'global'
+	option enabled '1'
+	# deteksi otomatis semua interface di zona firewall WAN
+	option auto_detect '1'
+	# jeda antar pengecekan (detik)
+	option interval '5'
+	# batas waktu tunggu balasan ping (detik)
+	option timeout '2'
+	# berapa kali gagal berturut-turut sebelum WAN dianggap mati
+	option fail_count '3'
+	# berapa kali berhasil berturut-turut sebelum WAN dianggap pulih
+	option up_count '5'
+	# reset koneksi lama saat pindah WAN, agar langsung lewat WAN baru
+	option flush_conntrack '1'
+	list targets '8.8.8.8'
+	list targets '1.1.1.1'
+
+# Contoh WAN manual (opsional). Metric di sini menang atas deteksi otomatis.
+# Makin kecil metric = makin utama.
+#config wan
+#	option interface 'wan'
+#	option metric '10'
+#	option enabled '1'
+#
+#config wan
+#	option interface 'wan2'
+#	option metric '20'
+#	option enabled '1'
